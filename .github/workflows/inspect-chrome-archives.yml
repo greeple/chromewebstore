@@ -1,0 +1,92 @@
+name: Inspect Chrome extension archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      scan_mode:
+        description: >-
+          samples_only = samples + full TXT; metadata_only = also fully scan the
+          3.2 GB metadata TAR; extensions_only = scan the 203.8 GB CRX TAR;
+          entries_only = scan the 188.9 GB entries TAR; all_archives = scan all three TARs.
+        type: choice
+        options:
+          - metadata_only
+          - samples_only
+          - extensions_only
+          - entries_only
+          - all_archives
+        default: metadata_only
+        required: true
+      sample_mib:
+        description: MiB of extracted member data to save from each TAR (1–50).
+        type: string
+        default: '10'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chrome-extension-archive-inspection
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    name: Stream-inspect Archive.org collections
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Check out workflow files
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Explain selected scan mode
+        shell: bash
+        env:
+          SCAN_MODE: ${{ inputs.scan_mode }}
+          SAMPLE_MIB: ${{ inputs.sample_mib }}
+        run: |
+          echo "Scan mode: ${SCAN_MODE}"
+          echo "Sample size: ${SAMPLE_MIB} MiB per TAR"
+          case "${SCAN_MODE}" in
+            all_archives)
+              echo "::warning::This mode sequentially reads all three TARs, including about 400 GB of extension data. It may exceed the six-hour hosted-job limit. The TAR files are streamed, not saved to runner disk."
+              ;;
+            extensions_only)
+              echo "::warning::This mode reads the complete 203.8 GB extensions.tar.gz sequentially. The archive is streamed, not saved to runner disk."
+              ;;
+            entries_only)
+              echo "::warning::This mode reads the complete 188.9 GB entries.tar.xz sequentially. The archive is streamed, not saved to runner disk."
+              ;;
+            metadata_only)
+              echo "This mode fully scans metadata.tar.gz (about 3.2 GB) and the small TXT list. It does not scan the two very large extension archives."
+              ;;
+            *)
+              echo "This mode only downloads small samples and the complete TXT list."
+              ;;
+          esac
+
+      - name: Inspect archives
+        shell: bash
+        env:
+          SCAN_MODE: ${{ inputs.scan_mode }}
+          SAMPLE_MIB: ${{ inputs.sample_mib }}
+        run: |
+          set -euo pipefail
+          python scripts/inspect_chrome_archives.py \
+            --mode "${SCAN_MODE}" \
+            --sample-mib "${SAMPLE_MIB}"
+
+      - name: Upload inspection results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chrome-extension-archive-inspection-${{ github.run_number }}
+          path: archive-inspection/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 14
