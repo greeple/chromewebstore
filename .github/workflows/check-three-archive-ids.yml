@@ -1,0 +1,44 @@
+name: Check extension IDs in three archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_id_presence_csv:
+        description: 'Create a complete ID-to-source CSV (still small compared with the previous artifact)'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: '1'
+
+jobs:
+  compare-ids:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Compare IDs from all three sources
+        run: >-
+          python scripts/check_three_archive_ids.py
+          --output-dir results
+          ${{ inputs.include_id_presence_csv && '--presence-csv' || '' }}
+
+      - name: Upload compact ID comparison
+        uses: actions/upload-artifact@v4
+        with:
+          name: three-source-id-comparison
+          path: results/
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 14
