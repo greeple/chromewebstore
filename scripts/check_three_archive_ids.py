@@ -24,7 +24,8 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-SCRIPT_VERSION = "2026-12-13.2"
+SCRIPT_VERSION = "2026-12-13.3"
+PERSONAL_JSON_BASENAMES = frozenset({"data.json", "combined.json"})
 
 API_METADATA_URL = "https://archive.org/download/chrome-webstore-extension-scrape/metadata.tar.gz"
 SECOND_LIST_URL = "https://archive.org/download/every-chrome-extension/every-chrome-extension.txt"
@@ -122,12 +123,61 @@ def save_progress_ids(path: Path, ids: set[str], already_written: set[str]) -> N
     already_written.update(new_ids)
 
 
-def get_api_metadata_ids(session: requests.Session, output_dir: Path) -> tuple[set[str], dict[str, Any]]:
-    """Scan primary IDs using metadata/<id> paths only; consume payload efficiently."""
-    ids: set[str] = set()
+def load_api_metadata_cache(cache_dir: Path) -> tuple[set[str], dict[str, Any]] | None:
+    """Load a previously completed API ID scan; reject incomplete or malformed caches."""
+    ids_path = cache_dir / "api-metadata-ids.txt"
+    stats_path = cache_dir / "api-metadata-stats.json"
+    if not ids_path.is_file() or not stats_path.is_file():
+        return None
+    try:
+        with ids_path.open("r", encoding="ascii") as handle:
+            ids = {line.strip().lower() for line in handle if line.strip()}
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        if not ids or any(not ID_RE.fullmatch(value) for value in ids):
+            raise ValueError("cached ID list is empty or contains invalid IDs")
+        if not isinstance(stats, dict) or stats.get("complete") is not True:
+            raise ValueError("cached scan statistics do not mark the scan complete")
+        if stats.get("unique_primary_ids") != len(ids):
+            raise ValueError("cached ID count does not match cached statistics")
+        stats["cache_used"] = True
+        return ids, stats
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as exc:
+        log(f"[metadata cache] Ignoring invalid cache: {exc}")
+        return None
+
+
+def save_api_metadata_cache(cache_dir: Path, ids: set[str], stats: dict[str, Any]) -> None:
+    """Persist only a fully completed API ID scan for reuse by later workflow runs."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    write_ids(cache_dir / "api-metadata-ids.txt", ids)
+    cached_stats = dict(stats)
+    cached_stats["cache_used"] = False
+    (cache_dir / "api-metadata-stats.json").write_text(
+        json.dumps(cached_stats, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def get_api_metadata_ids(
+    session: requests.Session, output_dir: Path, cache_dir: Path
+) -> tuple[set[str], dict[str, Any]]:
+    """Read cached primary IDs or scan metadata/<id> paths from the streamed TAR."""
     checkpoint_path = output_dir / "source-id-lists" / "api-metadata-ids-progress.txt"
     final_path = output_dir / "source-id-lists" / "api-metadata-ids.txt"
+
+    cached = load_api_metadata_cache(cache_dir)
+    if cached is not None:
+        ids, stats = cached
+        write_ids(final_path, ids)
+        checkpoint_path.unlink(missing_ok=True)
+        log(
+            f"\n[1/3] Reusing cached API metadata ID list: {len(ids):,} IDs "
+            f"(original scan: {stats.get('elapsed_seconds', 0) / 60:.1f} min)"
+        )
+        return ids, stats
+
     checkpoint_path.unlink(missing_ok=True)
+    final_path.unlink(missing_ok=True)
+    ids: set[str] = set()
     progress_written: set[str] = set()
     stats: dict[str, Any] = {
         "tar_members": 0,
@@ -138,6 +188,7 @@ def get_api_metadata_ids(session: requests.Session, output_dir: Path) -> tuple[s
         "compressed_bytes_read": 0,
         "elapsed_seconds": 0,
         "complete": False,
+        "cache_used": False,
     }
 
     log("\n[1/3] Scanning primary IDs from metadata.tar.gz")
@@ -205,12 +256,16 @@ def get_api_metadata_ids(session: requests.Session, output_dir: Path) -> tuple[s
     stats["unique_primary_ids"] = len(ids)
     stats["elapsed_seconds"] = round(time.monotonic() - started, 2)
     stats["complete"] = True
+    if not ids:
+        raise RuntimeError("metadata.tar.gz scan completed but found no valid metadata/<id> paths")
     write_ids(final_path, ids)
     checkpoint_path.unlink(missing_ok=True)
+    save_api_metadata_cache(cache_dir, ids, stats)
     log(
         f"[metadata] COMPLETE: {len(ids):,} IDs from {stats['metadata_files']:,} metadata files; "
         f"{stats['compressed_bytes_read'] / (1024**3):.2f} GiB read in {stats['elapsed_seconds'] / 60:.1f} min"
     )
+    log(f"[metadata cache] Saved completed ID scan to {cache_dir}")
     return ids, stats
 
 
@@ -243,7 +298,7 @@ def iter_primary_records(value: Any) -> Iterable[dict[str, Any]]:
     """Yield extension records with their own direct `id`; ignore nested related IDs."""
     if isinstance(value, dict):
         candidate = value.get("id")
-        if isinstance(candidate, str) and ID_RE.fullmatch(candidate.strip()):
+        if isinstance(candidate, str) and ID_RE.fullmatch(candidate.strip().lower()):
             yield value
             return
         for child in value.values():
@@ -274,17 +329,23 @@ def get_personal_data_ids(
         json_infos = [
             info for info in bundle.infolist()
             if not info.is_dir()
-            and info.filename.lower().endswith(".json")
-            and "/data/" in ("/" + info.filename.replace("\\", "/").lower())
+            and info.filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            in PERSONAL_JSON_BASENAMES
         ]
+        json_infos.sort(key=lambda info: info.filename.lower())
         if not json_infos:
-            json_infos = [
-                info for info in bundle.infolist()
-                if not info.is_dir()
-                and info.filename.lower().endswith(".json")
-                and info.filename.replace("\\", "/").lower().startswith("data/")
+            archive_json = [
+                info.filename for info in bundle.infolist()
+                if not info.is_dir() and info.filename.lower().endswith(".json")
             ]
+            preview = ", ".join(archive_json[:20]) if archive_json else "(no JSON files in ZIP)"
+            raise RuntimeError(
+                "No personal JSON files named data.json or combined.json were found. "
+                f"JSON files present: {preview}"
+            )
         log(f"[personal data] JSON files to inspect: {len(json_infos)}")
+        for info in json_infos:
+            log(f"[personal data] selected: {info.filename}")
         for index, info in enumerate(json_infos, start=1):
             stats["json_files"] += 1
             try:
@@ -308,6 +369,15 @@ def get_personal_data_ids(
             if index % 5 == 0 or index == len(json_infos):
                 log(f"[personal data] files={index}/{len(json_infos)}; unique IDs={len(ids):,}")
     stats["unique_ids"] = len(ids)
+    if not ids:
+        raise RuntimeError(
+            "The selected personal JSON files were read, but no valid 32-character extension IDs were found."
+        )
+    if stats["json_parse_errors"]:
+        raise RuntimeError(
+            f"Could not parse {stats['json_parse_errors']} of {stats['json_files']} selected personal JSON files; "
+            "refusing to compare an incomplete personal ID set."
+        )
     write_ids(output_dir / "source-id-lists" / "personal-data-zip-ids.txt", ids)
 
     if include_mapping:
@@ -413,6 +483,7 @@ def compare_and_write(
         f"- API metadata files: {api_stats['metadata_files']:,}",
         f"- API compressed bytes read: {api_stats['compressed_bytes_read']:,}",
         f"- API scan time: {api_stats['elapsed_seconds'] / 60:.1f} minutes",
+        f"- API ID cache used: {'yes' if api_stats.get('cache_used') else 'no'}",
         f"- Personal JSON files: {personal_stats['json_files']:,}",
         f"- Personal JSON parse errors: {personal_stats['json_parse_errors']:,}",
         f"- Second TXT lines: {second_stats['lines']:,}",
@@ -447,7 +518,6 @@ def main() -> int:
     work_dir = Path(args.work_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
-    # Create output roots up front so artifact paths are deterministic.
     for folder in ("summary", "source-id-lists", "membership-groups"):
         (output_dir / folder).mkdir(parents=True, exist_ok=True)
     log(f"[startup] Three-source ID checker {SCRIPT_VERSION}")
@@ -456,7 +526,7 @@ def main() -> int:
     started = time.monotonic()
     session = make_session()
     try:
-        api_ids, api_stats = get_api_metadata_ids(session, output_dir)
+        api_ids, api_stats = get_api_metadata_ids(session, output_dir, work_dir / "api-metadata-cache")
         second_ids, second_stats = get_second_txt_ids(session, output_dir)
         personal_ids, personal_stats, _ = get_personal_data_ids(
             session, work_dir / "personal-data.zip", output_dir, include_mapping=not args.no_personal_mapping
