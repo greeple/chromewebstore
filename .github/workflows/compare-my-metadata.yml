@@ -1,0 +1,66 @@
+name: Compare my Chrome Web Store data with raw metadata
+
+on:
+  workflow_dispatch:
+    inputs:
+      records_per_part:
+        description: Maximum records in each JSONL part (keeps files comfortable to open)
+        required: true
+        default: "1000"
+        type: string
+      max_part_mb:
+        description: Maximum size of each JSONL part in MiB
+        required: true
+        default: "4"
+        type: string
+      metadata_limit:
+        description: Test only the first N metadata files; use 0 for the complete archive
+        required: true
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  compare:
+    name: Compare personal JSON and complete API metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade -r requirements.txt
+
+      - name: Run parser tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Run comparison
+        run: |
+          python scripts/compare_my_metadata.py \
+            --records-per-part "${{ inputs.records_per_part }}" \
+            --max-part-mb "${{ inputs.max_part_mb }}" \
+            --metadata-limit "${{ inputs.metadata_limit }}" \
+            --output comparison-output \
+            --work work
+
+      - name: Upload comparison results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chrome-metadata-comparison
+          path: comparison-output/
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 30
