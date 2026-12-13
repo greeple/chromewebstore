@@ -1,0 +1,306 @@
+name: Scan extension packages in three archives
+
+on:
+  workflow_dispatch:
+    inputs:
+      id_source_run_id:
+        description: >-
+          Numeric GitHub Actions run ID of the successful "Check extension IDs in three archives"
+          run that produced the id-check-source-lists artifact.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: chrome-extension-package-inventory
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  prepare-ids:
+    name: Get the combined ID list
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate scanner syntax
+        run: python -m py_compile scripts/scan_extension_packages.py
+
+      - name: Download all-unique-ids.txt from the previous ID-check run
+        uses: actions/download-artifact@v7
+        with:
+          name: id-check-source-lists
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.id_source_run_id }}
+          github-token: ${{ github.token }}
+          path: input/source-lists
+
+      - name: Validate the ID list
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          p = Path("input/source-lists/all-unique-ids.txt")
+          if not p.is_file():
+              raise SystemExit(f"Не найден {p}. Проверь run ID и наличие артефакта id-check-source-lists.")
+          ids = {line.strip().lower() for line in p.read_text(encoding="ascii").splitlines() if line.strip()}
+          invalid = [value for value in ids if not re.fullmatch(r"[a-p]{32}", value)]
+          if not ids or invalid:
+              raise SystemExit(f"Список некорректен: ID={len(ids):,}, invalid={len(invalid):,}")
+          print(f"Проверено уникальных ID: {len(ids):,}")
+          print(f"Файл: {p.stat().st_size:,} bytes")
+          PY
+
+      - name: Upload the target ID list for the three scan jobs
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-target-ids
+          path: input/source-lists/all-unique-ids.txt
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 1
+
+  scan-personal:
+    name: Scan personal category ZIP archives
+    needs: prepare-ids
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate scanner syntax
+        run: python -m py_compile scripts/scan_extension_packages.py
+
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Download target IDs
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-target-ids
+          path: input
+
+      - name: Inspect 22 personal ZIP central directories and data.json metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u scripts/scan_extension_packages.py scan-personal \
+            --ids input/all-unique-ids.txt \
+            --output scan-output/personal \
+            --work-dir work/personal
+
+      - name: Upload personal archive index (including partial results)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-personal
+          path: scan-output/personal/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 1
+
+  scan-first:
+    name: Stream first archive CRX TAR (extensions.tar.gz)
+    needs: prepare-ids
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate scanner syntax
+        run: python -m py_compile scripts/scan_extension_packages.py
+
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Download target IDs
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-target-ids
+          path: input
+
+      - name: Stream-scan CRX packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u scripts/scan_extension_packages.py scan-first \
+            --ids input/all-unique-ids.txt \
+            --output scan-output/first \
+            --max-minutes 345
+
+      - name: Upload first archive index (including partial results)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-first
+          path: scan-output/first/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 1
+
+  scan-second:
+    name: Stream second archive ZIP TAR (entries.tar.xz)
+    needs: prepare-ids
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate scanner syntax
+        run: python -m py_compile scripts/scan_extension_packages.py
+
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Download target IDs
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-target-ids
+          path: input
+
+      - name: Stream-scan ZIP packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u scripts/scan_extension_packages.py scan-second \
+            --ids input/all-unique-ids.txt \
+            --output scan-output/second \
+            --max-minutes 345
+
+      - name: Upload second archive index (including partial results)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-second
+          path: scan-output/second/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 1
+
+  merge-results:
+    name: Merge inventories and publish Russian report
+    if: always()
+    needs: [prepare-ids, scan-personal, scan-first, scan-second]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Validate scanner syntax
+        run: python -m py_compile scripts/scan_extension_packages.py
+
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Download target ID list
+        if: needs.prepare-ids.result == 'success'
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-target-ids
+          path: input
+
+      - name: Download personal scan results when available
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-personal
+          path: raw/personal
+
+      - name: Download first archive scan results when available
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-first
+          path: raw/first
+
+      - name: Download second archive scan results when available
+        if: always()
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: package-scan-second
+          path: raw/second
+
+      - name: Build combined CSV files and Russian GitHub Summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -s input/all-unique-ids.txt ]]; then
+            {
+              echo "# Инвентаризация CRX/ZIP расширений Chrome"
+              echo
+              echo "**Не удалось получить all-unique-ids.txt.** Проверь ID запуска предыдущего workflow и артефакт id-check-source-lists."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          python -u scripts/scan_extension_packages.py merge \
+            --ids input/all-unique-ids.txt \
+            --personal raw/personal \
+            --first raw/first \
+            --second raw/second \
+            --output results
+
+      - name: Upload ID size summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-id-size-summary
+          path: |
+            results/id-size-summary.csv
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
+
+      - name: Upload package versions and large-file details
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-package-details
+          path: |
+            results/package-inventory.csv
+            results/version-differences.csv
+            results/large-packages-over-100MiB.csv
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
