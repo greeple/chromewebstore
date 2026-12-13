@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       include_presence_csv:
-        description: 'Create a separate per-ID source-presence CSV artifact'
+        description: "Create a separate per-ID source-presence CSV artifact"
         required: true
         type: boolean
         default: false
       include_personal_mapping:
-        description: 'Create a separate CSV mapping personal IDs to data.json paths'
+        description: "Create a separate CSV mapping personal IDs to data.json paths"
         required: true
         type: boolean
         default: true
@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PYTHONUNBUFFERED: '1'
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   compare-ids:
@@ -35,10 +35,37 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: "3.12"
 
       - name: Install HTTP client
         run: python -m pip install --disable-pip-version-check requests
+
+      # This catches the exact previous failure: a truncated file containing
+      # function definitions but no executable main() silently exits with code 0.
+      - name: Validate the complete Python script
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m py_compile scripts/check_three_archive_ids.py
+          python - <<'PY'
+          from pathlib import Path
+          p = Path("scripts/check_three_archive_ids.py")
+          source = p.read_text(encoding="utf-8")
+          required = [
+              'SCRIPT_VERSION = "2026-12-13.2"',
+              "def get_api_metadata_ids(",
+              "def get_second_txt_ids(",
+              "def get_personal_data_ids(",
+              "def compare_and_write(",
+              "def main() -> int:",
+              'if __name__ == "__main__":',
+              "raise SystemExit(main())",
+          ]
+          missing = [item for item in required if item not in source]
+          print(f"Validated script: {p} ({p.stat().st_size:,} bytes, {len(source.splitlines()):,} lines)")
+          if missing:
+              raise SystemExit("Script is incomplete; missing: " + ", ".join(missing))
+          PY
 
       - name: Compare IDs from all three sources
         shell: bash
@@ -54,43 +81,103 @@ jobs:
           if [[ "${INCLUDE_MAPPING}" != "true" ]]; then
             ARGS+=(--no-personal-mapping)
           fi
-          python scripts/check_three_archive_ids.py "${ARGS[@]}"
+          python -u scripts/check_three_archive_ids.py "${ARGS[@]}"
 
-      - name: Upload summary only
-        if: always()
+      - name: Verify that all required result files exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          required_nonempty=(
+            results/summary/report.md
+            results/summary/summary.json
+            results/source-id-lists/personal-data-zip-ids.txt
+            results/source-id-lists/api-metadata-ids.txt
+            results/source-id-lists/second-collection-txt-ids.txt
+            results/source-id-lists/all-unique-ids.txt
+          )
+          for file in "${required_nonempty[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "Missing or empty required output: $file" >&2
+              exit 1
+            fi
+          done
+          # Membership groups are created even when a group has zero IDs, so
+          # check existence rather than non-zero file size for these files.
+          required_groups=(
+            in_all_three.txt
+            personal_and_api_only.txt
+            personal_and_second_only.txt
+            api_and_second_only.txt
+            personal_only.txt
+            api_only.txt
+            second_only.txt
+          )
+          for name in "${required_groups[@]}"; do
+            file="results/membership-groups/$name"
+            if [[ ! -f "$file" ]]; then
+              echo "Missing required membership file: $file" >&2
+              exit 1
+            fi
+          done
+          echo "All required outputs exist:"
+          find results -maxdepth 3 -type f -printf '%p (%s bytes)\n' | sort
+
+      # Every output family is uploaded as a separate artifact. Required
+      # artifacts use if-no-files-found:error; a silent empty success is impossible.
+      - name: Upload summary
         uses: actions/upload-artifact@v4
         with:
           name: id-check-summary
           path: results/summary/
-          if-no-files-found: warn
+          if-no-files-found: error
           compression-level: 6
           retention-days: 14
 
-      - name: Upload source ID lists only
-        if: always()
+      - name: Upload source ID lists
         uses: actions/upload-artifact@v4
         with:
           name: id-check-source-lists
-          path: results/source-id-lists/
-          if-no-files-found: warn
+          path: results/source-id-lists/*.txt
+          if-no-files-found: error
           compression-level: 6
           retention-days: 14
 
-      - name: Upload membership groups only
-        if: always()
+      - name: Upload membership groups
         uses: actions/upload-artifact@v4
         with:
           name: id-check-membership-groups
-          path: results/membership-groups/
-          if-no-files-found: warn
+          path: results/membership-groups/*.txt
+          if-no-files-found: error
           compression-level: 6
           retention-days: 14
 
-      - name: Upload personal JSON mapping only
-        if: always() && inputs.include_personal_mapping
+      - name: Upload personal JSON mapping
+        if: inputs.include_personal_mapping
         uses: actions/upload-artifact@v4
         with:
           name: id-check-personal-json-mapping
-          path: results/personal-json-mapping/
-          if-no-files-found: warn
+          path: results/personal-json-mapping/personal-id-json-paths.csv
+          if-no-files-found: error
           compression-level: 6
+          retention-days: 14
+
+      - name: Upload presence matrix
+        if: inputs.include_presence_csv
+        uses: actions/upload-artifact@v4
+        with:
+          name: id-check-presence-matrix
+          path: results/presence-matrix/id-source-presence.csv
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 14
+
+      # Optional checkpoint exists only while the API TAR scan is running.
+      - name: Upload API scan checkpoint if present
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: id-check-api-progress-checkpoint
+          path: results/source-id-lists/api-metadata-ids-progress.txt
+          if-no-files-found: ignore
+          compression-level: 6
+          retention-days: 3
