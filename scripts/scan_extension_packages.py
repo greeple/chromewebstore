@@ -10,6 +10,8 @@ temporary files), including for multi-gigabyte members.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import csv
 import hashlib
 import io
@@ -36,7 +38,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-SCRIPT_VERSION = "2026-12-14.1"
+SCRIPT_VERSION = "2026-12-14.2"
 USER_AGENT = "Mozilla/5.0 (compatible; ChromeExtensionPackageInventory/1.0; +https://github.com/)"
 ID_RE = re.compile(r"(?<![a-z0-9])([a-p]{32})(?![a-z0-9])", re.IGNORECASE)
 STRICT_ID_RE = re.compile(r"^[a-p]{32}$")
@@ -395,6 +397,7 @@ def probe_xz_index(url: str = SECOND_TAR_URL) -> dict[str, Any]:
                 "range_supported": True,
                 "remote_size_bytes": total_size,
                 "resolved_host": response.url.split("/", 3)[2] if "://" in response.url else "",
+                "resolved_url": response.url,
             })
         if total_size < 24:
             raise RuntimeError("Файл слишком мал для корректного XZ Stream")
@@ -459,6 +462,230 @@ def probe_xz_index(url: str = SECOND_TAR_URL) -> dict[str, Any]:
         return result
     finally:
         session.close()
+
+
+class ParallelHTTPRangeReader:
+    """Fetch HTTP byte ranges concurrently but expose them in strict file order.
+
+    This is useful for a single-block XZ stream: XZ decompression remains serial,
+    but network transfer can use several Archive.org range connections. Only a
+    bounded window of compressed chunks is buffered in memory.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        total_size: int,
+        *,
+        start_byte: int = 0,
+        block_size: int = 8 * 1024 * 1024,
+        workers: int = 8,
+        window: int | None = None,
+    ):
+        if total_size <= 0 or start_byte < 0 or start_byte >= total_size:
+            raise ValueError("Invalid HTTP Range source size/start byte")
+        if block_size < 1024 * 1024 or workers < 1:
+            raise ValueError("Invalid HTTP Range block size or worker count")
+        self.url = url
+        self.total_size = total_size
+        self.start_byte = start_byte
+        self.block_size = block_size
+        self.workers = workers
+        self.window = max(workers, window or workers * 2)
+        self.expected_bytes = total_size - start_byte
+        self.total_blocks = (self.expected_bytes + block_size - 1) // block_size
+        self.executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ia-range")
+        self.local = threading.local()
+        self.sessions: list[requests.Session] = []
+        self.sessions_lock = threading.Lock()
+        self.pending: dict[int, Any] = {}
+        self.next_submit = 0
+        self.next_consume = 0
+        self.current = b""
+        self.current_offset = 0
+        self.position = 0
+        self.bytes_downloaded = 0
+        self.closed = False
+        self._fill_window()
+        log(
+            f"[second] HTTP Range: workers={workers}; chunk={block_size // (1024*1024)} MiB; "
+            f"prefetch={self.window} chunks (до {self.window * block_size // (1024*1024)} MiB в памяти)"
+        )
+
+    def _session(self) -> requests.Session:
+        session = getattr(self.local, "session", None)
+        if session is None:
+            session = make_session()
+            self.local.session = session
+            with self.sessions_lock:
+                self.sessions.append(session)
+        return session
+
+    def _fetch_block(self, block_index: int) -> bytes:
+        start = self.start_byte + block_index * self.block_size
+        end = min(self.total_size, start + self.block_size) - 1
+        expected_len = end - start + 1
+        headers = {
+            "Range": f"bytes={start}-{end}",
+            "Accept-Encoding": "identity",
+            "Cache-Control": "no-cache",
+        }
+        last_error: BaseException | None = None
+        for attempt in range(1, 5):
+            try:
+                session = self._session()
+                with session.get(
+                    self.url, headers=headers, stream=True,
+                    timeout=(30, 90), allow_redirects=True,
+                ) as response:
+                    if response.status_code != 206:
+                        raise RuntimeError(f"HTTP Range {start}-{end}: status {response.status_code}")
+                    value = response.headers.get("Content-Range", "")
+                    expected_header = f"bytes {start}-{end}/{self.total_size}"
+                    if value.strip().lower() != expected_header.lower():
+                        raise RuntimeError(
+                            f"HTTP Range {start}-{end}: Content-Range {value!r}, expected {expected_header!r}"
+                        )
+                    chunks: list[bytes] = []
+                    remaining = expected_len
+                    while remaining:
+                        data = response.raw.read(min(CHUNK_SIZE, remaining), decode_content=False)
+                        if not data:
+                            raise EOFError(f"Range {start}-{end} truncated; missing {remaining} bytes")
+                        chunks.append(data)
+                        remaining -= len(data)
+                    block = b"".join(chunks)
+                    if len(block) != expected_len:
+                        raise RuntimeError(f"Range block length {len(block)} != {expected_len}")
+                with self.sessions_lock:
+                    self.bytes_downloaded += len(block)
+                return block
+            except BaseException as exc:  # noqa: BLE001 - retry one specific range
+                last_error = exc
+                if attempt < 4:
+                    time.sleep(min(2 ** (attempt - 1), 8))
+        raise RuntimeError(f"Не удалось загрузить HTTP Range {start}-{end}: {last_error}") from last_error
+
+    def _fill_window(self) -> None:
+        while self.next_submit < self.total_blocks and len(self.pending) < self.window:
+            index = self.next_submit
+            self.pending[index] = self.executor.submit(self._fetch_block, index)
+            self.next_submit += 1
+
+    def read(self, size: int = -1) -> bytes:
+        if self.closed:
+            raise ValueError("I/O operation on closed HTTP Range stream")
+        if size is None or size < 0:
+            chunks = []
+            while True:
+                block = self.read(CHUNK_SIZE)
+                if not block:
+                    return b"".join(chunks)
+                chunks.append(block)
+        if size == 0 or self.position >= self.expected_bytes:
+            return b""
+        wanted = min(size, self.expected_bytes - self.position)
+        output = bytearray()
+        while len(output) < wanted:
+            if self.current_offset >= len(self.current):
+                if self.next_consume >= self.total_blocks:
+                    break
+                future = self.pending.pop(self.next_consume)
+                self.current = future.result()
+                self.current_offset = 0
+                self.next_consume += 1
+                self._fill_window()
+            take = min(wanted - len(output), len(self.current) - self.current_offset)
+            if take <= 0:
+                break
+            output.extend(self.current[self.current_offset:self.current_offset + take])
+            self.current_offset += take
+            self.position += take
+        return bytes(output)
+
+    def tell(self) -> int:
+        return self.position
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.executor.shutdown(wait=True, cancel_futures=True)
+        with self.sessions_lock:
+            sessions, self.sessions = self.sessions, []
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        self.pending.clear()
+        self.current = b""
+
+
+def benchmark_http_ranges(url: str = SECOND_TAR_URL) -> dict[str, Any]:
+    """Compare a small one-connection read with an ordered 8-connection read."""
+    probe = probe_xz_index(url)
+    result: dict[str, Any] = {
+        "url": url,
+        "xz_block_count": probe.get("block_count"),
+        "remote_size_bytes": probe.get("remote_size_bytes"),
+        "range_supported": probe.get("range_supported", False),
+        "parallel_decode_possible": probe.get("parallel_decode_possible", False),
+        "tests": [],
+    }
+    if not probe.get("xz_index_valid"):
+        result["error"] = probe.get("probe_error", "XZ index probe failed")
+        return result
+    resolved_url = probe.get("resolved_url") or url
+    total_size = int(probe["remote_size_bytes"])
+    tests = [
+        {"label": "single_connection", "workers": 1, "block_size": 8 * 1024 * 1024, "window": 1, "bytes": 8 * 1024 * 1024, "start": 0},
+        {"label": "eight_parallel_connections", "workers": 8, "block_size": 8 * 1024 * 1024, "window": 8, "bytes": 64 * 1024 * 1024, "start": 16 * 1024 * 1024},
+    ]
+    for test in tests:
+        if test["start"] + test["bytes"] > total_size:
+            result["error"] = "Archive too small for the planned Range benchmark"
+            return result
+        reader = ParallelHTTPRangeReader(
+            resolved_url, total_size,
+            start_byte=test["start"], block_size=test["block_size"],
+            workers=test["workers"], window=test["window"],
+        )
+        start_time = time.monotonic()
+        received = 0
+        try:
+            while received < test["bytes"]:
+                block = reader.read(min(CHUNK_SIZE, test["bytes"] - received))
+                if not block:
+                    break
+                received += len(block)
+        finally:
+            reader.close()
+        elapsed = max(0.001, time.monotonic() - start_time)
+        test_result = {
+            "label": test["label"],
+            "workers": test["workers"],
+            "bytes_requested": test["bytes"],
+            "bytes_received": received,
+            "elapsed_seconds": round(elapsed, 2),
+            "throughput_mib_s": round(received / elapsed / (1024 * 1024), 3),
+            "complete": received == test["bytes"],
+        }
+        result["tests"].append(test_result)
+        log(
+            f"[range benchmark] {test_result['label']}: {received:,} bytes in {elapsed:.1f}s; "
+            f"{test_result['throughput_mib_s']:.2f} MiB/s"
+        )
+        if received != test["bytes"]:
+            result["error"] = f"Incomplete benchmark read for {test['label']}"
+            break
+    if len(result["tests"]) == 2 and result["tests"][0]["throughput_mib_s"] > 0:
+        result["speedup_vs_single"] = round(
+            result["tests"][1]["throughput_mib_s"] / result["tests"][0]["throughput_mib_s"], 2
+        )
+    result["resolved_host"] = probe.get("resolved_host", "")
+    result["xz_index_probe"] = probe
+    return result
 
 
 class XZProcessReader:
@@ -889,20 +1116,45 @@ def scan_tar(source_key: str, ids_path: Path, output_dir: Path, max_minutes: int
         writer = csv.DictWriter(csv_handle, fieldnames=PACKAGE_FIELDS, extrasaction="ignore")
         writer.writeheader()
         try:
-            with requests.get(url, stream=True, timeout=(45, 300), headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}) as response:
-                response.raise_for_status()
-                content_length = response.headers.get("Content-Length")
-                remote_total = int(content_length) if content_length else 0
-                if remote_total:
-                    summary["remote_compressed_bytes"] = remote_total
-                    log(f"[{source_key}] Размер удалённого TAR: {remote_total:,} bytes")
-                counter = CountingReader(response.raw)
+            with ExitStack() as stack:
                 if source_key == "second":
-                    archive_stream = XZProcessReader(counter, memlimit="3GiB", threads=0)
-                    tar_mode = "r|"
+                    assert xz_info is not None
+                    total_size = int(xz_info.get("remote_size_bytes") or 0)
+                    range_url = str(xz_info.get("resolved_url") or url)
+                    if total_size <= 0:
+                        raise RuntimeError("XZ preflight не вернул размер entries.tar.xz")
+                    raw_source = ParallelHTTPRangeReader(
+                        range_url, total_size,
+                        block_size=8 * 1024 * 1024,
+                        workers=8,
+                        window=16,
+                    )
+                    stack.callback(raw_source.close)
+                    remote_total = total_size
+                    summary["download_mode"] = "parallel_http_ranges_ordered_single_xz_decoder"
+                    summary["http_range_workers"] = 8
+                    summary["http_range_block_bytes"] = 8 * 1024 * 1024
+                    archive_stream = XZProcessReader(CountingReader(raw_source), memlimit="3GiB", threads=0)
+                    stack.callback(archive_stream.close)
                 else:
+                    response = stack.enter_context(requests.get(
+                        url, stream=True, timeout=(45, 300),
+                        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "identity"},
+                    ))
+                    response.raise_for_status()
+                    content_length = response.headers.get("Content-Length")
+                    remote_total = int(content_length) if content_length else 0
+                    if remote_total:
+                        summary["remote_compressed_bytes"] = remote_total
+                        log(f"[{source_key}] Размер удалённого TAR: {remote_total:,} bytes")
+                    counter = CountingReader(response.raw)
                     archive_stream = gzip.GzipFile(fileobj=counter, mode="rb")
-                    tar_mode = "r|"
+                    stack.callback(archive_stream.close)
+
+                if source_key == "second":
+                    counter = archive_stream.source
+                summary.setdefault("remote_compressed_bytes", remote_total)
+                tar_mode = "r|"
                 try:
                     with tarfile.open(fileobj=archive_stream, mode=tar_mode, bufsize=CHUNK_SIZE) as archive:
                         for member in archive:
@@ -944,8 +1196,8 @@ def scan_tar(source_key: str, ids_path: Path, output_dir: Path, max_minutes: int
                                         summary["matched_package_files"] += 1
                                         matched_ids.add(extension_id)
                             else:
-                                # Drain each member explicitly in bounded blocks; this also handles
-                                # 1–2 GiB files without buffering them in RAM.
+                                # Drain members explicitly in bounded blocks; this also handles
+                                # 1–2 GiB files without buffering them in RAM or writing to disk.
                                 extracted = archive.extractfile(member)
                                 if extracted is not None:
                                     while True:
@@ -973,23 +1225,28 @@ def scan_tar(source_key: str, ids_path: Path, output_dir: Path, max_minutes: int
                                     eta_text = f"; progress={percent:.1f}%; ETA={remaining_seconds/60:.1f} min"
                                 else:
                                     eta_text = ""
+                                downloaded_text = ""
+                                if source_key == "second":
+                                    fetched = raw_source.bytes_downloaded
+                                    downloaded_text = f"; HTTP downloaded={fetched:,} bytes"
                                 log(
                                     f"[{source_key}] members={summary['members_seen']:,}; "
                                     f"files={summary['regular_files']:,}; matches={summary['matched_package_files']:,}; "
                                     f"unique IDs={len(matched_ids):,}; TAR stream={read:,} bytes ({rate:.1f} MiB/s); "
-                                    f"time={elapsed/60:.1f} min{eta_text}"
+                                    f"time={elapsed/60:.1f} min{eta_text}{downloaded_text}"
                                 )
                                 csv_handle.flush()
                                 last_log = now
-                    # Force the decompressor through its trailer so truncated/corrupt XZ streams
+                    # Force the decompressor through its trailer so truncated/corrupt streams
                     # do not silently look like a complete TAR inventory.
                     while archive_stream.read(CHUNK_SIZE):
                         pass
                     if source_key == "second":
                         archive_stream.finish()
-                finally:
                     if source_key == "second":
-                        archive_stream.close()
+                        summary["http_bytes_downloaded"] = raw_source.bytes_downloaded
+                finally:
+                    pass
             if not summary["errors"]:
                 summary["complete"] = True
         except Exception as exc:  # noqa: BLE001 - keep partial inventory for merge/report
@@ -1610,6 +1867,9 @@ def main() -> int:
     p = sub.add_parser("probe-second")
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--github-output", type=Path)
+    p = sub.add_parser("benchmark-second-ranges")
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--github-output", type=Path)
     p = sub.add_parser("scan-personal")
     p.add_argument("--ids", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
@@ -1626,6 +1886,17 @@ def main() -> int:
         return scan_tar("first", args.ids, args.output, args.max_minutes)
     if args.command == "scan-second":
         return scan_tar("second", args.ids, args.output, args.max_minutes)
+    if args.command == "benchmark-second-ranges":
+        info = benchmark_http_ranges()
+        write_json(args.output, info)
+        log(json.dumps(info, ensure_ascii=False, indent=2))
+        if args.github_output:
+            args.github_output.parent.mkdir(parents=True, exist_ok=True)
+            with args.github_output.open("a", encoding="utf-8") as handle:
+                handle.write(f"range_benchmark_ok={'true' if all(x.get('complete') for x in info.get('tests', [])) else 'false'}\n")
+                handle.write(f"range_workers=8\n")
+                handle.write(f"range_speedup={info.get('speedup_vs_single', 0)}\n")
+        return 0 if all(x.get("complete") for x in info.get("tests", [])) else 1
     if args.command == "probe-second":
         info = probe_xz_index()
         write_json(args.output, info)
