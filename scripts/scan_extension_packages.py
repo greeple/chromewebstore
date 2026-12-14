@@ -19,8 +19,12 @@ import gzip
 from datetime import datetime, timezone
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tarfile
+import tempfile
+import threading
 import time
 import zipfile
 import zlib
@@ -32,7 +36,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-SCRIPT_VERSION = "2026-12-13.3"
+SCRIPT_VERSION = "2026-12-14.1"
 USER_AGENT = "Mozilla/5.0 (compatible; ChromeExtensionPackageInventory/1.0; +https://github.com/)"
 ID_RE = re.compile(r"(?<![a-z0-9])([a-p]{32})(?![a-z0-9])", re.IGNORECASE)
 STRICT_ID_RE = re.compile(r"^[a-p]{32}$")
@@ -335,6 +339,241 @@ class XZLimitedReader:
         return bytes(output)
 
 
+
+def _read_http_range(session: requests.Session, url: str, start: int, end: int, total_size: int) -> bytes:
+    headers = {"Range": f"bytes={start}-{end}"}
+    with session.get(url, headers=headers, stream=True, timeout=(30, 180), allow_redirects=True) as response:
+        if response.status_code != 206:
+            raise RuntimeError(f"HTTP Range {start}-{end} вернул статус {response.status_code}")
+        content_range = response.headers.get("Content-Range", "")
+        expected = f"bytes {start}-{end}/{total_size}"
+        if content_range.strip().lower() != expected.lower():
+            raise RuntimeError(f"Неверный Content-Range: {content_range!r}; ожидалось {expected!r}")
+        data = response.raw.read(end - start + 1)
+    if len(data) != end - start + 1:
+        raise RuntimeError(f"Неполный HTTP Range: {len(data)} bytes вместо {end - start + 1}")
+    return data
+
+
+def _read_xz_vli(data: bytes, offset: int) -> tuple[int, int]:
+    value = 0
+    shift = 0
+    for _ in range(9):
+        if offset >= len(data):
+            raise ValueError("Оборванное VLI значение в XZ Index")
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return value, offset
+        shift += 7
+    raise ValueError("Слишком длинное VLI значение в XZ Index")
+
+
+def probe_xz_index(url: str = SECOND_TAR_URL) -> dict[str, Any]:
+    """Inspect only the XZ footer and index through HTTP Range requests.
+
+    This is a tiny preflight: it does not download or decompress the TAR.
+    XZ Utils can parallel-decompress only XZ streams that contain independently
+    compressed blocks with size information. The index tells us whether that
+    is even possible before spending hours on another full scan.
+    """
+    session = make_session()
+    result: dict[str, Any] = {"url": url, "range_supported": False, "parallel_decode_possible": False}
+    try:
+        with session.get(url, headers={"Range": "bytes=0-0"}, stream=True,
+                         timeout=(30, 180), allow_redirects=True) as response:
+            if response.status_code != 206:
+                raise RuntimeError(f"Archive.org не поддержал HTTP Range (HTTP {response.status_code})")
+            value = response.headers.get("Content-Range", "")
+            match = re.fullmatch(r"bytes\s+0-0/(\d+)", value.strip(), re.IGNORECASE)
+            if not match:
+                raise RuntimeError(f"Не удалось определить размер файла: Content-Range={value!r}")
+            total_size = int(match.group(1))
+            response.raw.read(1)
+            result.update({
+                "range_supported": True,
+                "remote_size_bytes": total_size,
+                "resolved_host": response.url.split("/", 3)[2] if "://" in response.url else "",
+            })
+        if total_size < 24:
+            raise RuntimeError("Файл слишком мал для корректного XZ Stream")
+        footer = _read_http_range(session, url, total_size - 12, total_size - 1, total_size)
+        if footer[10:12] != b"YZ":
+            raise RuntimeError(f"Не найдена сигнатура XZ Footer YZ: {footer[10:12].hex()}")
+        stored_footer_crc = int.from_bytes(footer[0:4], "little")
+        actual_footer_crc = zlib.crc32(footer[4:10]) & 0xFFFFFFFF
+        if stored_footer_crc != actual_footer_crc:
+            raise RuntimeError("CRC32 XZ Footer не совпал")
+        backward_size = int.from_bytes(footer[4:8], "little")
+        index_size = (backward_size + 1) * 4
+        if index_size <= 0 or index_size > 64 * 1024 * 1024 or index_size + 12 > total_size:
+            raise RuntimeError(f"Неправдоподобный размер XZ Index: {index_size:,} bytes")
+        index_start = total_size - 12 - index_size
+        index_data = _read_http_range(session, url, index_start, index_start + index_size - 1, total_size)
+        if len(index_data) < 8 or index_data[0] != 0:
+            raise RuntimeError("Некорректный XZ Index indicator")
+        stored_index_crc = int.from_bytes(index_data[-4:], "little")
+        actual_index_crc = zlib.crc32(index_data[:-4]) & 0xFFFFFFFF
+        if stored_index_crc != actual_index_crc:
+            raise RuntimeError("CRC32 XZ Index не совпал")
+        body = index_data[:-4]
+        offset = 1
+        block_count, offset = _read_xz_vli(body, offset)
+        total_uncompressed = 0
+        total_unpadded = 0
+        max_uncompressed = 0
+        for _ in range(block_count):
+            unpadded, offset = _read_xz_vli(body, offset)
+            uncompressed, offset = _read_xz_vli(body, offset)
+            total_unpadded += unpadded
+            total_uncompressed += uncompressed
+            max_uncompressed = max(max_uncompressed, uncompressed)
+        if any(body[offset:]):
+            raise RuntimeError("Ненулевые байты в padding XZ Index")
+        stream_flags = footer[8:10]
+        if stream_flags[0] != 0 or (stream_flags[1] & 0xF0):
+            raise RuntimeError(f"Неизвестные/зарезервированные XZ Stream Flags: {stream_flags.hex()}")
+        check_id = stream_flags[1] & 0x0F
+        check_sizes = {0: 0, 1: 4, 4: 8, 10: 32}
+        check_size = check_sizes.get(check_id, -1)
+        result.update({
+            "xz_footer_valid": True,
+            "xz_index_valid": True,
+            "index_bytes": index_size,
+            "block_count": block_count,
+            "total_uncompressed_tar_bytes": total_uncompressed,
+            "max_uncompressed_block_bytes": max_uncompressed,
+            "check_id": check_id,
+            "check_bytes": check_size,
+            "parallel_decode_possible": block_count > 1,
+            "parallel_decode_note": (
+                "XZ содержит несколько блоков; xz --threads=0 может распаковывать их параллельно."
+                if block_count > 1 else
+                "XZ содержит один блок; xz --threads=0 не сможет распараллелить распаковку."
+            ),
+        })
+        return result
+    except Exception as exc:
+        result["probe_error"] = f"{type(exc).__name__}: {exc}"
+        return result
+    finally:
+        session.close()
+
+
+class XZProcessReader:
+    """Pipe a streamed HTTP response through xz CLI, enabling MT decode if possible.
+
+    xz itself detects whether the stream has independently encoded blocks. For
+    a single-block XZ file it remains single-threaded; the separate index probe
+    reports that limitation before the user elects to run a full scan.
+    """
+    def __init__(self, source: Any, memlimit: str = "3GiB", threads: int = 0):
+        executable = shutil.which("xz")
+        if not executable:
+            raise RuntimeError("Не найден xz CLI. Установи пакет xz-utils на runner.")
+        self.source = source
+        self.stderr_file = tempfile.TemporaryFile()
+        self.process = subprocess.Popen(
+            [executable, "--decompress", "--stdout", f"--threads={threads}",
+             f"--memlimit-decompress={memlimit}"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr_file,
+            bufsize=-1,
+        )
+        self.feed_error: BaseException | None = None
+        self.finished = False
+        self.feeder = threading.Thread(target=self._feed, name="xz-http-feeder", daemon=True)
+        self.feeder.start()
+        log(f"[second] XZ decoder: {executable}; threads={threads}; memlimit={memlimit}")
+
+    def _feed(self) -> None:
+        try:
+            assert self.process.stdin is not None
+            while True:
+                block = self.source.read(CHUNK_SIZE)
+                if not block:
+                    break
+                view = memoryview(block)
+                while view:
+                    written = self.process.stdin.write(view)
+                    if not written:
+                        raise BrokenPipeError("xz stdin unexpectedly closed")
+                    view = view[written:]
+        except BaseException as exc:  # noqa: BLE001 - delivered to the main thread
+            self.feed_error = exc
+        finally:
+            try:
+                if self.process.stdin:
+                    self.process.stdin.close()
+            except Exception:
+                pass
+
+    def _finish(self) -> None:
+        if self.finished:
+            return
+        self.feeder.join(timeout=30)
+        if self.feeder.is_alive():
+            self.process.terminate()
+            self.feeder.join(timeout=5)
+            raise TimeoutError("Поток передачи данных в xz не завершился")
+        return_code = self.process.wait(timeout=30)
+        self.stderr_file.seek(0)
+        stderr_text = self.stderr_file.read().decode("utf-8", errors="replace").strip()
+        self.finished = True
+        if self.feed_error is not None:
+            raise RuntimeError(f"Ошибка чтения/передачи HTTP-потока в xz: {self.feed_error}") from self.feed_error
+        if return_code != 0:
+            raise RuntimeError(f"xz завершился с кодом {return_code}: {stderr_text or 'без диагностики'}")
+        if stderr_text:
+            log(f"[second] xz: {stderr_text[:1000]}")
+
+    def read(self, size: int = -1) -> bytes:
+        if self.finished:
+            return b""
+        if size is None or size < 0:
+            pieces: list[bytes] = []
+            while True:
+                block = self.read(CHUNK_SIZE)
+                if not block:
+                    return b"".join(pieces)
+                pieces.append(block)
+        if size == 0:
+            return b""
+        assert self.process.stdout is not None
+        data = self.process.stdout.read(size)
+        if not data:
+            self._finish()
+        return data
+
+    def finish(self) -> None:
+        while self.read(CHUNK_SIZE):
+            pass
+        self._finish()
+
+    def close(self) -> None:
+        if not self.finished:
+            try:
+                self.process.terminate()
+            except Exception:
+                pass
+            try:
+                if self.process.stdout:
+                    self.process.stdout.close()
+            except Exception:
+                pass
+            self.feeder.join(timeout=2)
+            try:
+                self.process.wait(timeout=2)
+            except Exception:
+                try:
+                    self.process.kill()
+                except Exception:
+                    pass
+        try:
+            self.stderr_file.close()
+        except Exception:
+            pass
+
 def parse_zip64_extra(extra: bytes, uncomp: int, comp: int, local_offset: int) -> tuple[int, int, int]:
     cursor = 0
     while cursor + 4 <= len(extra):
@@ -528,18 +767,36 @@ def read_manifest_from_capture(prefix: bytes, tail: bytes, package_size: int, is
         return result
 
 
-def capture_package(stream: Any, package_size: int, is_crx: bool, deadline: float | None = None) -> dict[str, Any]:
+def capture_package(
+    stream: Any, package_size: int, is_crx: bool,
+    deadline: float | None = None, member_path: str = "",
+) -> dict[str, Any]:
     prefix = bytearray()
     tail_chunks: list[bytes] = []
     tail_length = 0
     read_bytes = 0
+    started = time.monotonic()
+    last_progress = started
     while True:
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("Достигнут внутренний лимит времени во время чтения большого TAR member")
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            raise TimeoutError(
+                f"Достигнут внутренний лимит при чтении TAR member {member_path}: "
+                f"прочитано {read_bytes:,} из {package_size:,} bytes"
+            )
         block = stream.read(CHUNK_SIZE)
         if not block:
             break
         read_bytes += len(block)
+        if now - last_progress >= 60:
+            elapsed = max(1.0, now - started)
+            rate = read_bytes / elapsed / (1024 * 1024)
+            percent = (read_bytes / package_size * 100.0) if package_size else 100.0
+            log(
+                f"[member] {member_path}: {read_bytes:,}/{package_size:,} bytes "
+                f"({percent:.1f}%; {rate:.2f} MiB/s; {elapsed/60:.1f} min)"
+            )
+            last_progress = now
         if len(prefix) < ZIP_PREFIX_LIMIT:
             need = ZIP_PREFIX_LIMIT - len(prefix)
             prefix.extend(block[:need])
@@ -618,6 +875,16 @@ def scan_tar(source_key: str, ids_path: Path, output_dir: Path, max_minutes: int
     started = time.monotonic()
     last_log = started
     log(f"[{source_key}] Начато потоковое сканирование {archive_file}; TAR целиком на диск не сохраняется; внутренний лимит {max_minutes} мин")
+    xz_info: dict[str, Any] | None = None
+    if source_key == "second":
+        xz_info = probe_xz_index(url)
+        summary["xz_index_probe"] = xz_info
+        if xz_info.get("parallel_decode_possible"):
+            log(f"[second] XZ Index: {xz_info['block_count']:,} blocks; parallel decoder available")
+        elif xz_info.get("block_count") == 1:
+            log("[second] ВНИМАНИЕ: XZ состоит из одного блока; многопоточная распаковка не ускорит его.")
+        else:
+            log(f"[second] XZ Index не удалось проверить: {xz_info.get('probe_error', 'unknown error')}")
     with packages_path.open("w", encoding="utf-8-sig", newline="") as csv_handle:
         writer = csv.DictWriter(csv_handle, fieldnames=PACKAGE_FIELDS, extrasaction="ignore")
         writer.writeheader()
@@ -631,86 +898,98 @@ def scan_tar(source_key: str, ids_path: Path, output_dir: Path, max_minutes: int
                     log(f"[{source_key}] Размер удалённого TAR: {remote_total:,} bytes")
                 counter = CountingReader(response.raw)
                 if source_key == "second":
-                    archive_stream = XZLimitedReader(counter, memlimit=512 * 1024 * 1024)
+                    archive_stream = XZProcessReader(counter, memlimit="3GiB", threads=0)
                     tar_mode = "r|"
                 else:
                     archive_stream = gzip.GzipFile(fileobj=counter, mode="rb")
                     tar_mode = "r|"
-                with tarfile.open(fileobj=archive_stream, mode=tar_mode, bufsize=CHUNK_SIZE) as archive:
-                    for member in archive:
-                        summary["members_seen"] += 1
-                        if not member.isfile():
-                            continue
-                        summary["regular_files"] += 1
-                        member_path = member.name.replace("\\", "/")
-                        candidates = ids_in_text(member_path)
-                        candidates &= ids
-                        suffix = Path(member_path).suffix.lower()
-                        if candidates and suffix == ext:
-                            extracted = archive.extractfile(member)
-                            if extracted is None:
-                                summary["errors"].append(f"Не удалось прочитать TAR member: {member_path}")
-                            else:
-                                parse_result = capture_package(extracted, member.size, is_crx, deadline=started + max_minutes * 60)
-                                extracted.close()
-                                if parse_result.get("streamed_member_bytes") != member.size:
-                                    mismatch = (
-                                        f"Размер потока не совпал с TAR header для {member_path}: "
-                                        f"{parse_result.get('streamed_member_bytes')} != {member.size}"
+                try:
+                    with tarfile.open(fileobj=archive_stream, mode=tar_mode, bufsize=CHUNK_SIZE) as archive:
+                        for member in archive:
+                            summary["members_seen"] += 1
+                            if not member.isfile():
+                                continue
+                            summary["regular_files"] += 1
+                            member_path = member.name.replace("\\", "/")
+                            candidates = ids_in_text(member_path)
+                            candidates &= ids
+                            suffix = Path(member_path).suffix.lower()
+                            if candidates and suffix == ext:
+                                extracted = archive.extractfile(member)
+                                if extracted is None:
+                                    summary["errors"].append(f"Не удалось прочитать TAR member: {member_path}")
+                                else:
+                                    if member.size >= 100 * 1024 * 1024:
+                                        log(f"[{source_key}] Большой пакет: {member_path}; {member.size:,} bytes")
+                                    parse_result = capture_package(
+                                        extracted, member.size, is_crx,
+                                        deadline=started + max_minutes * 60,
+                                        member_path=member_path,
                                     )
-                                    summary["errors"].append(mismatch)
-                                    summary["complete"] = False
-                                    parse_result["manifest_status"] = "member_stream_size_mismatch"
-                                for extension_id in sorted(candidates):
-                                    writer.writerow(package_record(
-                                        source_key, extension_id, archive_file, member_path,
-                                        "CRX" if is_crx else "ZIP", member.size, parse_result,
-                                        tar_mtime=member.mtime,
-                                    ))
-                                    summary["matched_package_files"] += 1
-                                    matched_ids.add(extension_id)
-                        else:
-                            # Drain each member explicitly in bounded blocks; this also handles
-                            # 1–2 GiB files without buffering them in RAM.
-                            extracted = archive.extractfile(member)
-                            if extracted is not None:
-                                while True:
-                                    block = extracted.read(CHUNK_SIZE)
-                                    if not block:
-                                        break
-                                    if time.monotonic() >= started + max_minutes * 60:
-                                        raise TimeoutError(
-                                            f"Достигнут внутренний лимит {max_minutes} минут во время пропуска {member_path}"
+                                    extracted.close()
+                                    if parse_result.get("streamed_member_bytes") != member.size:
+                                        mismatch = (
+                                            f"Размер потока не совпал с TAR header для {member_path}: "
+                                            f"{parse_result.get('streamed_member_bytes')} != {member.size}"
                                         )
-                                extracted.close()
-                        now = time.monotonic()
-                        if now - started >= max_minutes * 60:
-                            raise TimeoutError(
-                                f"Достигнут внутренний лимит {max_minutes} минут; частичный CSV сохранён "
-                                "до жёсткого лимита GitHub Actions, чтобы успеть загрузить артефакт."
-                            )
-                        if now - last_log >= 20:
-                            elapsed = max(1.0, now - started)
-                            read = counter.bytes_read
-                            rate = read / elapsed / (1024 * 1024)
-                            if remote_total and rate > 0:
-                                percent = min(100.0, read / remote_total * 100.0)
-                                remaining_seconds = max(0.0, remote_total - read) / (rate * 1024 * 1024)
-                                eta_text = f"; progress={percent:.1f}%; ETA={remaining_seconds/60:.1f} min"
+                                        summary["errors"].append(mismatch)
+                                        summary["complete"] = False
+                                        parse_result["manifest_status"] = "member_stream_size_mismatch"
+                                    for extension_id in sorted(candidates):
+                                        writer.writerow(package_record(
+                                            source_key, extension_id, archive_file, member_path,
+                                            "CRX" if is_crx else "ZIP", member.size, parse_result,
+                                            tar_mtime=member.mtime,
+                                        ))
+                                        summary["matched_package_files"] += 1
+                                        matched_ids.add(extension_id)
                             else:
-                                eta_text = ""
-                            log(
-                                f"[{source_key}] members={summary['members_seen']:,}; "
-                                f"files={summary['regular_files']:,}; matches={summary['matched_package_files']:,}; "
-                                f"unique IDs={len(matched_ids):,}; TAR stream={read:,} bytes ({rate:.1f} MiB/s); "
-                                f"time={elapsed/60:.1f} min{eta_text}"
-                            )
-                            csv_handle.flush()
-                            last_log = now
-                # Force the decompressor through its trailer so truncated/corrupt XZ streams
-                # do not silently look like a complete TAR inventory.
-                while archive_stream.read(CHUNK_SIZE):
-                    pass
+                                # Drain each member explicitly in bounded blocks; this also handles
+                                # 1–2 GiB files without buffering them in RAM.
+                                extracted = archive.extractfile(member)
+                                if extracted is not None:
+                                    while True:
+                                        block = extracted.read(CHUNK_SIZE)
+                                        if not block:
+                                            break
+                                        if time.monotonic() >= started + max_minutes * 60:
+                                            raise TimeoutError(
+                                                f"Достигнут внутренний лимит {max_minutes} минут во время пропуска {member_path}"
+                                            )
+                                    extracted.close()
+                            now = time.monotonic()
+                            if now - started >= max_minutes * 60:
+                                raise TimeoutError(
+                                    f"Достигнут внутренний лимит {max_minutes} минут; частичный CSV сохранён "
+                                    "до жёсткого лимита GitHub Actions, чтобы успеть загрузить артефакт."
+                                )
+                            if now - last_log >= 20:
+                                elapsed = max(1.0, now - started)
+                                read = counter.bytes_read
+                                rate = read / elapsed / (1024 * 1024)
+                                if remote_total and rate > 0:
+                                    percent = min(100.0, read / remote_total * 100.0)
+                                    remaining_seconds = max(0.0, remote_total - read) / (rate * 1024 * 1024)
+                                    eta_text = f"; progress={percent:.1f}%; ETA={remaining_seconds/60:.1f} min"
+                                else:
+                                    eta_text = ""
+                                log(
+                                    f"[{source_key}] members={summary['members_seen']:,}; "
+                                    f"files={summary['regular_files']:,}; matches={summary['matched_package_files']:,}; "
+                                    f"unique IDs={len(matched_ids):,}; TAR stream={read:,} bytes ({rate:.1f} MiB/s); "
+                                    f"time={elapsed/60:.1f} min{eta_text}"
+                                )
+                                csv_handle.flush()
+                                last_log = now
+                    # Force the decompressor through its trailer so truncated/corrupt XZ streams
+                    # do not silently look like a complete TAR inventory.
+                    while archive_stream.read(CHUNK_SIZE):
+                        pass
+                    if source_key == "second":
+                        archive_stream.finish()
+                finally:
+                    if source_key == "second":
+                        archive_stream.close()
             if not summary["errors"]:
                 summary["complete"] = True
         except Exception as exc:  # noqa: BLE001 - keep partial inventory for merge/report
@@ -1328,6 +1607,9 @@ def main() -> int:
         p.add_argument("--ids", required=True, type=Path)
         p.add_argument("--output", required=True, type=Path)
         p.add_argument("--max-minutes", type=int, default=345)
+    p = sub.add_parser("probe-second")
+    p.add_argument("--output", required=True, type=Path)
+    p.add_argument("--github-output", type=Path)
     p = sub.add_parser("scan-personal")
     p.add_argument("--ids", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
@@ -1344,6 +1626,19 @@ def main() -> int:
         return scan_tar("first", args.ids, args.output, args.max_minutes)
     if args.command == "scan-second":
         return scan_tar("second", args.ids, args.output, args.max_minutes)
+    if args.command == "probe-second":
+        info = probe_xz_index()
+        write_json(args.output, info)
+        log(json.dumps(info, ensure_ascii=False, indent=2))
+        if args.github_output:
+            args.github_output.parent.mkdir(parents=True, exist_ok=True)
+            with args.github_output.open("a", encoding="utf-8") as handle:
+                handle.write(f"block_count={info.get('block_count', 0)}\n")
+                handle.write(f"parallel_decode_possible={'true' if info.get('parallel_decode_possible') else 'false'}\n")
+                handle.write(f"probe_ok={'true' if info.get('xz_index_valid') else 'false'}\n")
+        if not info.get("xz_index_valid"):
+            return 1
+        return 0
     if args.command == "scan-personal":
         return scan_personal(args.ids, args.output, args.work_dir)
     if args.command == "merge":
