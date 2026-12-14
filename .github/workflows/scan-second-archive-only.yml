@@ -9,22 +9,23 @@ on:
           package-scan-personal, and package-scan-second artifacts.
         required: true
         type: string
-        default: "49162073752"
       run_mode:
         description: >-
-          probe_only preserves the previous results and checks the XZ index;
-          scan_second scans only entries.tar.xz and rebuilds the combined report.
+          probe_only preserves previous results and checks the XZ index;
+          range_speed_test benchmarks 1 vs 8 concurrent HTTP Range downloads;
+          scan_second scans only entries.tar.xz using ordered parallel range downloading.
         required: true
         type: choice
         options:
           - probe_only
+          - range_speed_test
           - scan_second
-        default: probe_only
+        default: range_speed_test
       allow_single_block_scan:
         description: >-
-          Allow a full scan even if entries.tar.xz is one XZ block and cannot
-          benefit from parallel decompression. Leave false unless you accept
-          that it may again exceed the six-hour runner limit.
+          Allow the full single-block XZ scan after the HTTP Range speed test.
+          XZ decompression itself remains serial; only network downloading is
+          parallelized. Keep false until the range test shows useful throughput.
         required: true
         type: boolean
         default: false
@@ -157,7 +158,7 @@ jobs:
           retention-days: 30
 
       - name: Preserve previous partial second scan for 30 days (probe mode)
-        if: inputs.run_mode == 'probe_only'
+        if: inputs.run_mode != 'scan_second'
         uses: actions/upload-artifact@v7
         with:
           name: package-scan-second
@@ -176,8 +177,8 @@ jobs:
           compression-level: 1
           retention-days: 30
 
-      - name: Preserve previous merged summary for 30 days (probe mode)
-        if: inputs.run_mode == 'probe_only'
+      - name: Preserve previous merged summary for 30 days (non-scan modes)
+        if: inputs.run_mode != 'scan_second'
         uses: actions/download-artifact@v8
         with:
           name: extension-id-size-summary
@@ -186,8 +187,8 @@ jobs:
           github-token: ${{ github.token }}
           path: preserved/old-summary
 
-      - name: Re-upload previous merged summary (probe mode)
-        if: inputs.run_mode == 'probe_only'
+      - name: Re-upload previous merged summary (non-scan modes)
+        if: inputs.run_mode != 'scan_second'
         uses: actions/upload-artifact@v7
         with:
           name: extension-id-size-summary
@@ -196,8 +197,8 @@ jobs:
           compression-level: 1
           retention-days: 30
 
-      - name: Preserve previous package details for 30 days (probe mode)
-        if: inputs.run_mode == 'probe_only'
+      - name: Preserve previous package details for 30 days (non-scan modes)
+        if: inputs.run_mode != 'scan_second'
         uses: actions/download-artifact@v8
         with:
           name: extension-package-details
@@ -206,8 +207,8 @@ jobs:
           github-token: ${{ github.token }}
           path: preserved/old-details
 
-      - name: Re-upload previous package details (probe mode)
-        if: inputs.run_mode == 'probe_only'
+      - name: Re-upload previous package details (non-scan modes)
+        if: inputs.run_mode != 'scan_second'
         uses: actions/upload-artifact@v7
         with:
           name: extension-package-details
@@ -260,6 +261,63 @@ jobs:
           compression-level: 6
           retention-days: 30
 
+      - name: Benchmark one vs eight HTTP Range connections (64 MiB parallel sample)
+        id: range-benchmark
+        if: inputs.run_mode == 'range_speed_test'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -u scripts/scan_extension_packages.py benchmark-second-ranges \
+            --output probe/entries-range-speed-test.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Add HTTP Range speed test to GitHub Summary
+        if: inputs.run_mode == 'range_speed_test' && always()
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          p = Path('probe/entries-range-speed-test.json')
+          print('## Тест скорости загрузки второго архива')
+          print()
+          if not p.exists():
+              print('Тест не создал результат. Полное сканирование не запускалось.')
+          else:
+              d = json.loads(p.read_text(encoding='utf-8'))
+              print(f"- XZ-блоков: {d.get('xz_block_count', 'не определено')}")
+              print(f"- Сервер Archive.org: `{d.get('resolved_host', 'не определён')}`")
+              print()
+              print('| Режим | Подключений | Передано | Время | Скорость |')
+              print('|---|---:|---:|---:|---:|')
+              for t in d.get('tests', []):
+                  print(f"| {t.get('label')} | {t.get('workers')} | {t.get('bytes_received', 0):,} bytes | {t.get('elapsed_seconds', 0):.1f} s | {t.get('throughput_mib_s', 0):.2f} MiB/s |")
+              if d.get('speedup_vs_single') is not None:
+                  print()
+                  print(f"Ускорение параллельной загрузки: **{d['speedup_vs_single']}x**")
+                  total = d.get('remote_size_bytes', 0)
+                  rate = d.get('tests', [{}, {}])[-1].get('throughput_mib_s', 0)
+                  if total and rate:
+                      hours = total / (rate * 1024 * 1024) / 3600
+                      print(f"Оценка загрузки 202.8 GB на этой скорости: **{hours:.1f} часа** без учёта распаковки и разбора TAR.")
+              if d.get('error'):
+                  print()
+                  print(f"Ошибка теста: `{d['error']}`")
+              print()
+              print('Тест скачал только небольшой набор Range-диапазонов; полный архив не сканировался.')
+          PY
+
+      - name: Upload HTTP Range speed test
+        if: inputs.run_mode == 'range_speed_test' && always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: entries-http-range-speed-test
+          path: probe/entries-range-speed-test.json
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 30
+
       - name: Refuse unsafe single-block full scan unless explicitly allowed
         if: inputs.run_mode == 'scan_second'
         shell: bash
@@ -277,9 +335,9 @@ jobs:
             echo "::notice::Предыдущие результаты уже сохранены в артефактах этого запуска на 30 дней."
             exit 1
           fi
-          echo "XZ blocks=$BLOCK_COUNT; continuing with xz --threads=0."
+          echo "XZ blocks=$BLOCK_COUNT; continuing with parallel HTTP Range downloads and a sequential XZ decoder."
 
-      - name: Scan only the second archive using xz multithread support
+      - name: Scan only the second archive using ordered parallel HTTP Range downloads
         id: scan-second
         if: inputs.run_mode == 'scan_second'
         continue-on-error: true
