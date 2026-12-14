@@ -1,0 +1,349 @@
+name: Scan second Chrome extension archive only
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_run_id:
+        description: >-
+          Run ID containing package-scan-target-ids, package-scan-first,
+          package-scan-personal, and package-scan-second artifacts.
+        required: true
+        type: string
+        default: "49162073752"
+      run_mode:
+        description: >-
+          probe_only preserves the previous results and checks the XZ index;
+          scan_second scans only entries.tar.xz and rebuilds the combined report.
+        required: true
+        type: choice
+        options:
+          - probe_only
+          - scan_second
+        default: probe_only
+      allow_single_block_scan:
+        description: >-
+          Allow a full scan even if entries.tar.xz is one XZ block and cannot
+          benefit from parallel decompression. Leave false unless you accept
+          that it may again exceed the six-hour runner limit.
+        required: true
+        type: boolean
+        default: false
+      max_minutes:
+        description: Internal scan limit, below the six-hour GitHub job limit.
+        required: true
+        type: string
+        default: "345"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: chrome-extension-second-archive-only
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  scan-second-only:
+    name: Preserve previous results and inspect entries.tar.xz
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install HTTP client and XZ tools
+        run: |
+          python -m pip install --disable-pip-version-check requests
+          sudo apt-get update
+          sudo apt-get install -y xz-utils
+          xz --version
+
+      - name: Download the previous target ID list
+        uses: actions/download-artifact@v8
+        with:
+          name: package-scan-target-ids
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: preserved/target-ids
+
+      - name: Download the completed first archive scan
+        uses: actions/download-artifact@v8
+        with:
+          name: package-scan-first
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: preserved/first
+
+      - name: Download the completed personal archive scan
+        uses: actions/download-artifact@v8
+        with:
+          name: package-scan-personal
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: preserved/personal
+
+      - name: Download the previous partial second archive scan
+        uses: actions/download-artifact@v8
+        with:
+          name: package-scan-second
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: preserved/second-partial
+
+      - name: Validate the preserved results
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s preserved/target-ids/all-unique-ids.txt
+          test -s preserved/first/packages.csv
+          test -s preserved/first/scan-summary.json
+          test -s preserved/personal/packages.csv
+          test -s preserved/second-partial/packages.csv
+          test -s preserved/second-partial/scan-summary.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          ids = [x.strip() for x in Path('preserved/target-ids/all-unique-ids.txt').read_text(encoding='ascii').splitlines() if x.strip()]
+          first = json.loads(Path('preserved/first/scan-summary.json').read_text(encoding='utf-8'))
+          personal = json.loads(Path('preserved/personal/scan-summary.json').read_text(encoding='utf-8'))
+          partial = json.loads(Path('preserved/second-partial/scan-summary.json').read_text(encoding='utf-8'))
+          print(f'Целевых ID: {len(ids):,}')
+          print(f'Первый архив complete={first.get("complete")}; packages={first.get("matched_package_files", 0):,}')
+          print(f'Личный архив complete={personal.get("complete")}; packages={personal.get("package_files", 0):,}')
+          print(f'Старый второй скан complete={partial.get("complete")}; packages={partial.get("matched_package_files", 0):,}')
+          if not first.get('complete') or not personal.get('complete'):
+              raise SystemExit('Предыдущие результаты первого или личного архива неполные; продолжение остановлено.')
+          PY
+
+      # Preserve these artifacts in the new run for 30 days. This is GitHub
+      # Actions artifact storage, not a cache; no archive is re-scanned here.
+      - name: Preserve target IDs for 30 days
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-target-ids
+          path: preserved/target-ids/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Preserve completed first archive index for 30 days
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-first
+          path: preserved/first/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Preserve personal archive index for 30 days
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-personal
+          path: preserved/personal/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Preserve previous partial second scan for 30 days (probe mode)
+        if: inputs.run_mode == 'probe_only'
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-second
+          path: preserved/second-partial/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Keep the old partial second scan for reference (scan mode)
+        if: inputs.run_mode == 'scan_second'
+        uses: actions/upload-artifact@v7
+        with:
+          name: previous-package-scan-second-partial
+          path: preserved/second-partial/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Preserve previous merged summary for 30 days (probe mode)
+        if: inputs.run_mode == 'probe_only'
+        uses: actions/download-artifact@v8
+        with:
+          name: extension-id-size-summary
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: preserved/old-summary
+
+      - name: Re-upload previous merged summary (probe mode)
+        if: inputs.run_mode == 'probe_only'
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-id-size-summary
+          path: preserved/old-summary/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Preserve previous package details for 30 days (probe mode)
+        if: inputs.run_mode == 'probe_only'
+        uses: actions/download-artifact@v8
+        with:
+          name: extension-package-details
+          repository: ${{ github.repository }}
+          run-id: ${{ inputs.previous_run_id }}
+          github-token: ${{ github.token }}
+          path: preserved/old-details
+
+      - name: Re-upload previous package details (probe mode)
+        if: inputs.run_mode == 'probe_only'
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-package-details
+          path: preserved/old-details/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 30
+
+      - name: Probe XZ footer and index using HTTP Range only
+        id: xz-probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p probe
+          python -m py_compile scripts/scan_extension_packages.py
+          python -u scripts/scan_extension_packages.py probe-second \
+            --output probe/entries-xz-index.json \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Add XZ diagnosis to GitHub Summary
+        if: always()
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          p = Path('probe/entries-xz-index.json')
+          print('## Проверка второго архива без полного скачивания')
+          print()
+          if not p.exists():
+              print('Не удалось получить индекс XZ. Полное сканирование не запускалось.')
+          else:
+              d = json.loads(p.read_text(encoding='utf-8'))
+              print(f'- Размер удалённого файла: {d.get("remote_size_bytes", 0):,} bytes')
+              print(f'- XZ-блоков: {d.get("block_count", "не определено")}')
+              print(f'- Распараллеливание возможно: {"да" if d.get("parallel_decode_possible") else "нет"}')
+              print(f'- Распакованный размер TAR по индексу: {d.get("total_uncompressed_tar_bytes", 0):,} bytes')
+              print(f'- Примечание: {d.get("parallel_decode_note", d.get("probe_error", "нет данных"))}')
+              print()
+              print('Проверка читала только XZ footer/index через HTTP Range; содержимое архива не сканировалось.')
+          PY
+
+      - name: Upload XZ index diagnosis
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: entries-xz-index-probe
+          path: probe/entries-xz-index.json
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 30
+
+      - name: Refuse unsafe single-block full scan unless explicitly allowed
+        if: inputs.run_mode == 'scan_second'
+        shell: bash
+        env:
+          BLOCK_COUNT: ${{ steps.xz-probe.outputs.block_count }}
+          ALLOW_SINGLE: ${{ inputs.allow_single_block_scan }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BLOCK_COUNT" || "$BLOCK_COUNT" == "0" ]]; then
+            echo "::error::Не удалось определить количество XZ-блоков. Полное сканирование не начато."
+            exit 1
+          fi
+          if [[ "$BLOCK_COUNT" == "1" && "$ALLOW_SINGLE" != "true" ]]; then
+            echo "::error::entries.tar.xz содержит один XZ-блок. Многопоточная распаковка не поможет; сканирование не запускалось, чтобы не тратить ещё шесть часов."
+            echo "::notice::Предыдущие результаты уже сохранены в артефактах этого запуска на 30 дней."
+            exit 1
+          fi
+          echo "XZ blocks=$BLOCK_COUNT; continuing with xz --threads=0."
+
+      - name: Scan only the second archive using xz multithread support
+        id: scan-second
+        if: inputs.run_mode == 'scan_second'
+        continue-on-error: true
+        shell: bash
+        env:
+          MAX_MINUTES: ${{ inputs.max_minutes }}
+        run: |
+          set -euo pipefail
+          python -u scripts/scan_extension_packages.py scan-second \
+            --ids preserved/target-ids/all-unique-ids.txt \
+            --output scan-output/second \
+            --max-minutes "$MAX_MINUTES"
+
+      - name: Upload new second archive scan (complete or partial)
+        if: inputs.run_mode == 'scan_second' && always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: package-scan-second
+          path: scan-output/second/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
+
+      - name: Merge new second scan with preserved first and personal results
+        id: merge
+        if: inputs.run_mode == 'scan_second' && always() && hashFiles('scan-output/second/scan-summary.json') != ''
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p results
+          python -u scripts/scan_extension_packages.py merge \
+            --ids preserved/target-ids/all-unique-ids.txt \
+            --personal preserved/personal \
+            --first preserved/first \
+            --second scan-output/second \
+            --output results
+
+      - name: Upload merged ID-size summary
+        if: inputs.run_mode == 'scan_second' && always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-id-size-summary
+          path: results/id-size-summary.csv
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
+
+      - name: Upload package versions and large-file details
+        if: inputs.run_mode == 'scan_second' && always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-package-details
+          path: |
+            results/package-inventory.csv
+            results/version-differences.csv
+            results/large-packages-over-100MiB.csv
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
+
+      - name: Fail the run if the second archive is still incomplete
+        if: inputs.run_mode == 'scan_second' && always() && (steps.scan-second.outcome != 'success' || steps.merge.outcome != 'success')
+        shell: bash
+        run: |
+          echo "The second archive scan or merge was incomplete. Partial files and the Russian Summary were retained as artifacts." >&2
+          exit 1
