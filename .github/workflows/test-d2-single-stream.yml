@@ -1,0 +1,33 @@
+name: Test Archive.org d2 single-stream download
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-d2-single-stream:
+    name: One 8 GiB Range request to d2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show curl version
+        run: curl --version | head -n 2
+
+      - name: Test one continuous Range request
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python3 scripts/test_d2_single_stream.py
+
+      - name: Upload diagnostic JSON
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-d2-single-stream-test
+          path: archive-d2-single-stream-report.json
+          if-no-files-found: warn
+          retention-days: 30
