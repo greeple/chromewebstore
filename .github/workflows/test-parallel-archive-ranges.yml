@@ -1,0 +1,82 @@
+name: Test parallel Archive.org downloads across runners
+
+on:
+  workflow_dispatch:
+    inputs:
+      size_mib:
+        description: "Размер одного большого Range-фрагмента на каждый runner"
+        required: true
+        type: choice
+        options:
+          - "512"
+          - "1024"
+          - "1900"
+        default: "1900"
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: "Runner ${{ matrix.worker }} — one large Range"
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        worker: [0, 1, 2]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Download one large range and measure throughput
+        id: benchmark
+        continue-on-error: true
+        run: |
+          python scripts/benchmark_parallel_archive_ranges.py \
+            --worker "${{ matrix.worker }}" \
+            --size-mib "${{ inputs.size_mib }}" \
+            --output "range-results/worker-${{ matrix.worker }}.json"
+
+      - name: Upload small diagnostic result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: range-test-${{ matrix.worker }}
+          path: range-results/worker-${{ matrix.worker }}.json
+          if-no-files-found: warn
+          compression-level: 0
+          retention-days: 7
+
+      - name: Fail this job if the transfer failed
+        if: steps.benchmark.outcome == 'failure'
+        run: exit 1
+
+  summarize:
+    name: Summarize parallel runner test
+    if: always()
+    needs: benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download diagnostic results
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: range-test-*
+          path: range-results
+          merge-multiple: true
+
+      - name: Write Russian summary
+        run: python scripts/summarize_parallel_archive_ranges.py
