@@ -1,0 +1,56 @@
+name: Test Archive.org direct datanode routes
+
+on:
+  workflow_dispatch:
+    inputs:
+      sample_gib:
+        description: Range size downloaded from each route, sequentially
+        required: true
+        type: choice
+        options:
+          - "0.25"
+          - "0.5"
+          - "1.0"
+        default: "1.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-direct-datanode-route-test
+  cancel-in-progress: false
+
+jobs:
+  test-routes:
+    name: Compare redirect, d1 and d2 on one runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install HTTP client
+        run: python -m pip install --disable-pip-version-check requests
+
+      - name: Test Archive.org download routes
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          python scripts/test_archive_datanode_routes.py \
+            --sample-gib "${{ inputs.sample_gib }}" \
+            --output-dir diagnostic-output
+
+      - name: Upload route test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-datanode-route-test
+          path: diagnostic-output/
+          if-no-files-found: warn
+          compression-level: 1
+          retention-days: 30
